@@ -1,7 +1,26 @@
 services:
   ich_iel-bot:
     image: git.scrunkly.cat/michelle/ich_iel-bot:latest
+    build: .
     restart: unless-stopped
+    depends_on:
+      - rred
+    environment:
+      RRED_BASE_URL: ${RRED_BASE_URL:-http://rred:18765}
     volumes:
       - ./data:/app/data
     env_file: ".env"
+
+  rred:
+    image: ghcr.io/rredtech/rred:latest
+    restart: unless-stopped
+    environment:
+      RRED_FETCH__STRATEGIES: '["browser"]'
+      RRED_FETCH__MAX_POSTS: ${POST_LIMIT:-20}
+      RRED_MEDIA__MODE: links
+    volumes:
+      - rred-data:/data
+    shm_size: 1gb
+
+volumes:
+  rred-data:

@@ -10,8 +10,8 @@ import os
 import re
 import logging
 import random
+from urllib.parse import quote, urlsplit
 import yt_player
-import xml.etree.ElementTree as ET
 
 # this is a bot which posts the latest image post from ich_iel
 # the code probably sucks, but it works, so I don't care
@@ -49,35 +49,59 @@ async def on_ready():
         task = asyncio.create_task(post_reddit_periodically())
 
 async def post_reddit_periodically():
+    interval = int(os.getenv("INTERVAL", 3600))
     while True:
-        await post_reddit()
-        await asyncio.sleep(int(os.getenv("INTERVAL", 3600)))
+        feed_available = await post_reddit()
+        await asyncio.sleep(interval if feed_available else min(interval, 300))
 
 async def get_latest_post(subreddit):
-    post_limit = os.getenv("POST_LIMIT", 20)
-    url = f"https://www.reddit.com/r/{subreddit}/hot.rss?limit={post_limit}"
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; ich_iel-Bot/1.1.0)"}
-    response = requests.get(url, headers=headers)
-    if response.status_code != 200:
-        logging.error(f"Failed to fetch RSS feed: {response.status_code}")
-        return []
-    posts = []
+    base_url = (os.getenv("RRED_BASE_URL") or "http://127.0.0.1:18765").rstrip("/")
+    url = f"{base_url}/api/r/{quote(subreddit, safe='+')}/hot.json"
+    params = {"limit": os.getenv("POST_LIMIT", "20"), "media": "links"}
     try:
-        root = ET.fromstring(response.text)
-        ns = {"atom": "http://www.w3.org/2005/Atom"}
-        for entry in root.findall("atom:entry", ns):
-            post_title = entry.find("atom:title", ns)
-            content = entry.find("atom:content", ns)
-            if post_title is None or content is None or content.text is None:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
+            async with session.get(url, params=params) as response:
+                response.raise_for_status()
+                feed = await response.json()
+        items = feed["items"]
+        if not isinstance(items, list):
+            raise ValueError("expected a list of feed items")
+    except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as error:
+        logging.error("Failed to read rred feed for r/%s: %s", subreddit, error)
+        return None
+
+    if feed.get("stale"):
+        logging.warning("rred is serving cached posts after a failed refresh for r/%s", subreddit)
+
+    posts = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        if not isinstance(title, str) or not title:
+            continue
+        image_urls = [item.get("url")]
+        media_items = item.get("media")
+        if isinstance(media_items, list):
+            image_urls.extend(
+                media.get("original_url")
+                for media in media_items
+                if isinstance(media, dict) and media.get("kind") == "image"
+            )
+        for image_url in image_urls:
+            if not isinstance(image_url, str) or not image_url:
                 continue
-            link_match = re.search(r'<a href="([^"]+)">\[link\]</a>', content.text)
-            if link_match and link_match.group(1).lower().endswith(('.jpg', '.jpeg', '.png', '.gif')):
-                logging.debug(f"Found image post: {post_title.text} - {link_match.group(1)}")
-                posts.append((post_title.text, link_match.group(1)))
-    except ET.ParseError as e:
-        logging.error(f"Error parsing RSS feed: {e}")
-        return []
-    
+            try:
+                image = urlsplit(image_url)
+            except ValueError:
+                continue
+            if image.scheme not in ("http", "https") or not image.netloc:
+                continue
+            image_id = re.search(r"/([^/]+)\.(?:jpe?g|png|gif)$", image.path, re.IGNORECASE)
+            if image_id:
+                posts.append((title, image_url, image_id.group(1)))
+                break
+
     return posts
 
 async def init_db():
@@ -244,9 +268,11 @@ async def capybara(message):
 async def post_reddit():
     subreddit = os.getenv("SUBREDDIT", "ich_iel")
     posts = await get_latest_post(subreddit)
+    if posts is None:
+        return False
     if not posts:
         logging.info("No image posts found.")
-        return
+        return True
     try:
         con = sqlite3.connect('data/ich_iel-bot.db')
         cur = con.cursor()
@@ -254,14 +280,10 @@ async def post_reddit():
         rows = cur.fetchall()
         if not rows:
             logging.info("No channels set")
-            return
+            return True
         for guild_id, channel_id in rows:
             logging.info(f"Processing guild {guild_id}")
-            for title, image_url in posts:
-                post_id_match = re.search(r"/([^/]+)\.(jpg|png|jpeg|gif)$", image_url)
-                if not post_id_match:
-                    continue
-                post_id = post_id_match.group(1)
+            for title, image_url, post_id in posts:
                 is_posted = cur.execute("SELECT post_id FROM posted WHERE guild_id = ? AND post_id = ?", (guild_id, post_id)).fetchone()
                 if is_posted:
                     logging.debug(f"Post {post_id} already posted in guild {guild_id}, skipping.")
@@ -299,6 +321,7 @@ async def post_reddit():
             logging.debug("All posts processed.")
     except sqlite3.Error as e:
         logging.error(f"Database error: {e}")
+    return True
 
 @bot.event
 async def on_message(message):

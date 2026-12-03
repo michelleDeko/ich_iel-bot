@@ -1,0 +1,6 @@
+# Keep local credentials and bot data out of the build context.
+*
+!Dockerfile
+!requirements.txt
+!main.py
+!yt_player.py
