@@ -1,6 +1,6 @@
 services:
   ich_iel-bot:
-    image: git.scrunkly.cat/michelle/ich_iel-bot:latest
+    image: forgejo.scrunkly.cat/michelle/ich_iel-bot:latest
     build: .
     restart: unless-stopped
     depends_on:
